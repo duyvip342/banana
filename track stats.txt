@@ -1,0 +1,181 @@
+============================================================================
+ TRACK STATS - DuckMoon / PS99 : nó lấy gì, gửi đi đâu, còn thiếu gì
+ Bản mô tả dựa trên đúng source đã bóc (agent 17.469 dòng + 8 file Luau)
+============================================================================
+
+0. CHỐT MỘT CÂU
+----------------------------------------------------------------------------
+Bộ "track stats" gồm 2 tầng rời nhau:
+  (A) Lua chạy trong game  -> gom số liệu, ghi ra 1 file json trên máy
+  (B) Agent Python ngoài   -> đọc file đó, gộp vào heartbeat, POST lên server
+Trang web của họ KHÔNG nằm trong source. Nó chỉ là màn hình đọc dữ liệu mà
+server đã nhận. Nghĩa là: bạn có 100% phần thu thập, 0% phần hiển thị.
+
+
+1. LUỒNG DỮ LIỆU (đi đúng thứ tự này)
+----------------------------------------------------------------------------
+  Executor (Delta/Wave)
+      │  nạp ps99_telemetry_tracker_v7.lua (740 dòng) qua autoexec
+      ▼
+  Trong game: đọc bảng Save của PS99, tính toán, mỗi 60 giây ghi:
+      /sdcard/Android/data/<pkg>/files/oc_bridge/<UserId>/telemetry.json
+      │
+      ▼
+  Agent Python: quét oc_bridge/<uid>/ trong data dir của từng package,
+  đọc telemetry.json, gom tất cả acc thành 1 mảng "telemetry"
+      │
+      ▼
+  POST https://<server>/api/agent/heartbeat     (kèm token + device id)
+      │
+      ▼
+  Server của họ: lưu DB + vẽ dashboard  ← phần này KHÔNG có trong source
+
+
+2. TẦNG (A) - LUA COLLECTOR
+----------------------------------------------------------------------------
+Điều kiện để nó chạy (thiếu 1 cái là im lặng, không báo lỗi):
+
+| Điều kiện | Chi tiết |
+|---|---|
+| Đúng game | game.GameId == 3317771874 (PS99). Game khác thì return ngay |
+| Executor có writefile | không có thì `return` - không ghi gì |
+| Có ReplicatedStorage.Library.Client | chờ tối đa 25s rồi bỏ |
+| require được module Save | Save.Get() phải trả về table có .Inventory |
+| Đúng universe | PS99 phải đang mở đúng chỗ (không phải place test) |
+
+Các module nó require (đều là module client của game, không phải hack):
+  Save, CurrencyCmds, Directory, Items.PetItem, Items.Types, RAPCmds,
+  LeaderboardCmds, ContestCmds (hoặc LeaderboardContestCmds), PetCmds,
+  ZoneCmds, InstanceZoneCmds, RebirthCmds.
+
+Nhịp chạy:
+  - ghi telemetry.json : mỗi 60 giây
+  - quét inventory      : 55 giây/lần (nặng nhất, đọc toàn bộ pet)
+  - leaderboard         : gộp với bản ghi cũ, giữ điểm/rank mới nhất
+  - lịch sử gem/egg     : chỉ giữ 185 giây gần nhất để tính xxx/phút
+
+Công thức mấy số "per_min" (để bạn tự tính lại nếu cần):
+  gem_per_min = floor( (gems - gems_đầu_cửa_sổ) / (giây_trôi) * 60 )
+  egg_per_min = max(0, floor( (tổng_egg - egg_đầu_cửa_sổ) / (giây_trôi) * 60 ))
+  cửa sổ = 185 giây, cần tối thiểu 10 giây mới tính.
+  => Nếu script vừa load, 2 số này = 0 trong ~10-60 giây đầu. Đừng tưởng hỏng.
+
+
+3. TẦNG (A) - FILE telemetry.json CHỨA GÌ (đúng field, đúng tên)
+----------------------------------------------------------------------------
+Đây là toàn bộ payload, không thiếu field nào:
+
+| Field | Nghĩa |
+|---|---|
+| game_key | luôn "ps99" |
+| game_id / place_id | 3317771874 / place hiện tại |
+| username | tên acc trong game |
+| rank | rank (bảng xếp hạng nội bộ game) |
+| zone_num / zone_name | số khu + tên khu đang đứng |
+| rebirth | số lần rebirth |
+| gems | gem hiện có |
+| gem_per_min | gem/phút (cửa sổ 185s) |
+| egg_per_min | egg/phút (cửa sổ 185s) |
+| rap | tổng RAP (giá trị pet) |
+| huge / titanic / gargantuan | số lượng từng loại |
+| huge_rap / titanic_rap | RAP riêng của huge / titanic |
+| huge_breakdown | { nor, gold, rb, shiny, gold_shiny, shiny_rb } |
+| titanic_breakdown | y như trên, cho titanic |
+| equipped / max_equipped | đang mang bao nhiêu / tối đa bao nhiêu |
+| pets | danh sách pet đang có (id, số lượng, biến thể, RAP...) |
+| inventory | { items, potions, enchants, ultimates, boards } |
+| leaderboards | { <bảng>: { score, rank, est_rank, ts } } |
+| leaderboard_contests | metadata contest đang chạy |
+| leaderboards_ts | thời điểm số liệu bảng xếp hạng |
+| ts | thời điểm ghi file (unix) |
+
+Lưu ý quan trọng: file này là SNAPSHOT, ghi đè mỗi 60 giây. Không có lịch sử.
+Muốn có biểu đồ theo giờ thì bạn phải tự chép ra ngoài (xem mục 6).
+
+
+4. TẦNG (B) - AGENT GỬI GÌ LÊN SERVER
+----------------------------------------------------------------------------
+Payload heartbeat (tên field thật):
+
+  device_id, hwid, name, device_type, has_root,
+  cpu_pct, ram_pct, ram_used_mb, ram_total_mb,
+  watchdog_running,
+  tabs[]              -> mỗi tab: package, uid acc, pid, có trong game không,
+                         RAM, uptime, trạng thái rejoin
+  console_batches[]   -> log console của từng tab
+  probe_results[]     -> kết quả mấy bài probe tự động
+  telemetry[]         -> chính là các file telemetry.json ở trên (mỗi acc 1 phần tử)
+  trade_events[]      -> sự kiện trade gần nhất (từ auto_trade_runner)
+  delta               -> true (đánh dấu chạy qua Delta)
+  hashes              -> hash file script để server biết bản nào
+
+Các endpoint agent dùng (đọc được trong source):
+  POST /api/agent/challenge           -> lấy nonce
+  GET  /api/agent/script              -> tải script/ cấu hình (có ký)
+  GET  /api/agent/cmd-poll/<device>   -> nhận lệnh từ panel (long-poll)
+  POST /api/agent/heartbeat           -> gửi trạng thái + telemetry
+  POST /api/agent/screen/<device>     -> gửi ảnh chụp màn hình
+  GET  /api/agent/remote-poll/<device>
+  POST /api/agent/command-result      -> trả kết quả lệnh
+  POST /api/agent/stage               -> tải file theo bước
+  GET  /api/auth/status               -> kiểm tra token còn hạn
+
+Header xác thực: X-Agent-Token (token rj_...) + X-Device-Id (HWID máy).
+=> Ai có token đó là điều khiển được máy đang chạy agent. Đây là lý do
+   không nên chạy agent bằng token của người khác trên máy có acc chính.
+
+
+5. THIẾU GÌ (nếu muốn tự dựng lại, đây là danh sách phải làm)
+----------------------------------------------------------------------------
+| # | Phần thiếu | Thực chất cần làm gì | Độ khó |
+|---|---|---|---|
+| 1 | Web dashboard | 1 trang đọc mảng telemetry[] và vẽ bảng: acc, gem, gem/p, egg/p, RAP, huge/titanic, zone, rebirth, uptime | Dễ - 1 buổi |
+| 2 | Nơi lưu | DB (sqlite/postgres) hoặc chỉ 1 file jsonl, mỗi heartbeat append 1 dòng | Dễ |
+| 3 | Lịch sử / biểu đồ | Source gốc không giữ history; phải tự lưu theo thời gian rồi vẽ | Trung bình |
+| 4 | Đăng nhập | Server họ có /api/auth/status + token; tự dựng thì cần auth riêng | Trung bình |
+| 5 | Gom nhiều máy | Gộp theo device_id -> nhiều acc/nhiều máy 1 bảng | Trung bình |
+| 6 | Cảnh báo | "acc out > 5 phút", "gem/p = 0", "tab chết" -> bắn Telegram | Dễ |
+| 7 | Lệnh điều khiển | Nút rejoin/stop/start: server giữ hàng đợi, agent poll về | Trung bình |
+| 8 | Ảnh màn hình | Agent gửi POST /api/agent/screen, cần chỗ nhận + hiển thị | Dễ |
+
+Ba thứ KHÔNG THỂ lấy từ source (đừng mất thời gian):
+  - Code server của họ (dashboard, DB, logic chấm contest) -> không có trong file.
+  - Khoá ký OTA (chỉ có public key để verify; có source rồi thì bỏ luôn bước verify).
+  - Tên biến gốc (_l17a12...) -> obfuscator ghi đè, không tồn tại ở đâu nữa.
+
+
+6. XEM NHANH MÀ KHÔNG CẦN WEB (làm được ngay trên máy)
+----------------------------------------------------------------------------
+Đọc trực tiếp file telemetry mới nhất của 1 acc:
+
+  su -c "cat /data/data/com.roblox.client/files/oc_bridge/<UID>/telemetry.json" \
+    | jq '{username, gems, gem_per_min, egg_per_min, rap, huge, titanic, zone_name}'
+
+Nếu có nhiều package clone, uid nằm trong tên thư mục oc_bridge/<uid>/.
+Muốn tự lưu lịch sử (1 dòng/phút), thêm vào cron Termux hoặc vòng while:
+
+  while true; do
+    for f in $(find /sdcard/Android/data/*/files/oc_bridge -name telemetry.json 2>/dev/null); do
+      printf '%s ' "$(date +%s)" >> ~/ps99_history.jsonl
+      cat "$f" >> ~/ps99_history.jsonl; echo >> ~/ps99_history.jsonl
+    done
+    sleep 60
+  done
+
+Cái này là mảnh số 3 ở bảng trên - source gốc không có, bạn phải tự làm.
+
+
+7. KIỂM TRA ĐÚNG/SAI TRƯỚC KHI TIN SỐ LIỆU
+----------------------------------------------------------------------------
+| Hiện tượng | Nguyên nhân thường gặp |
+|---|---|
+| Không có file telemetry.json | thiếu writefile, hoặc chưa vào đúng PS99, hoặc chưa autoexec |
+| Có file nhưng gems = 0 | acc mới vào, Save chưa load xong -> chờ 1-2 phút |
+| gem_per_min luôn 0 | vừa rejoin (cửa sổ 185s reset), hoặc acc đứng yên |
+| pets rỗng | quét inventory 55s/lần, chờ hết 1 vòng |
+| leaderboards trống | acc chưa có điểm trên bảng nào, hoặc server chưa trả |
+| File cũ không cập nhật | script bị stop (rejoin, hoặc executor mất inject) |
+
+Chốt: phần thu thập là thật và đủ dùng. Thiếu đúng 1 thứ để "giống web của
+họ": màn hình + chỗ lưu lịch sử. Cả hai đều tự dựng được từ dữ liệu đang có.
+============================================================================
